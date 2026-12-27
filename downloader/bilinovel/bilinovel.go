@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 
-	mapper "git.nite07.com/nite/font-mapper"
 	"github.com/PuerkitoBio/goquery"
 	"github.com/mxschmitt/playwright-go"
 )
@@ -30,7 +29,6 @@ var readTTF []byte
 var miLantingTTF []byte
 
 type Bilinovel struct {
-	fontMapper  *mapper.GlyphOutlineMapper
 	textOnly    bool
 	restyClient *utils.RestyClient
 
@@ -50,11 +48,10 @@ type BilinovelNewOption struct {
 }
 
 func New(option BilinovelNewOption) (*Bilinovel, error) {
-	fontMapper, err := mapper.NewGlyphOutlineMapper(readTTF, miLantingTTF)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create font mapper: %v", err)
-	}
 	restyClient := utils.NewRestyClient(50)
+	if err := restyClient.SetCookies("https://www.bilinovel.com", []*http.Cookie{{Name: "night", Value: "1"}}); err != nil {
+		return nil, fmt.Errorf("failed to initialize HTTP cookies: %w", err)
+	}
 
 	var logLevel slog.Level
 	if option.Debug {
@@ -68,7 +65,6 @@ func New(option BilinovelNewOption) (*Bilinovel, error) {
 	}
 
 	b := &Bilinovel{
-		fontMapper:     fontMapper,
 		textOnly:       false,
 		restyClient:    restyClient,
 		pages:          make(map[string]playwright.Page),
@@ -78,7 +74,7 @@ func New(option BilinovelNewOption) (*Bilinovel, error) {
 	}
 
 	// 初始化浏览器实例
-	err = b.initBrowser(option.Debug)
+	err := b.initBrowser(option.Debug)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init browser: %v", err)
 	}
@@ -115,6 +111,22 @@ func (b *Bilinovel) initBrowser(debug bool) error {
 	b.browserContext, err = b.browser.NewContext()
 	if err != nil {
 		return fmt.Errorf("could not create browser context: %w", err)
+	}
+
+	// Chapters are rendered only to restore their paragraph order. Images are
+	// downloaded separately, so avoid loading them in the browser.
+	if err := b.browserContext.Route("**/*", func(route playwright.Route) {
+		if route.Request().ResourceType() == "image" {
+			if err := route.Abort(); err != nil {
+				b.logger.Debug("failed to abort image request", slog.String("url", route.Request().URL()), slog.Any("error", err))
+			}
+			return
+		}
+		if err := route.Continue(); err != nil {
+			b.logger.Debug("failed to continue request", slog.String("url", route.Request().URL()), slog.Any("error", err))
+		}
+	}); err != nil {
+		return fmt.Errorf("could not intercept browser requests: %w", err)
 	}
 
 	b.logger.Info("Browser initialized successfully")
@@ -406,7 +418,6 @@ func (b *Bilinovel) getChapterByPage(pwPage playwright.Page, chapter *model.Chap
 	headers := map[string]string{
 		"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
 		"Accept-Language": "zh-CN,zh;q=0.9,en-GB;q=0.8,en;q=0.7,zh-TW;q=0.6",
-		"Cookie":          "night=1;",
 	}
 	resp, err := b.restyClient.R().SetHeaders(headers).Get(Url)
 	if err != nil {
@@ -422,10 +433,19 @@ func (b *Bilinovel) getChapterByPage(pwPage playwright.Page, chapter *model.Chap
 
 	html := resp.Body()
 
-	// 解决乱序问题
-	resortedHtml, err := b.processContentWithPlaywright(pwPage, string(html))
-	if err != nil {
-		return false, fmt.Errorf("failed to process html: %w", err)
+	var resortedHtml string
+	if isReaderVerification(string(html)) {
+		b.logger.Warn("Bilinovel requires reader verification", slog.String("url", Url))
+		resortedHtml, err = b.completeReaderVerification(pwPage, Url, string(html))
+		if err != nil {
+			return false, fmt.Errorf("failed to complete reader verification: %w", err)
+		}
+	} else {
+		// 解决乱序问题
+		resortedHtml, err = b.processContentWithPlaywright(pwPage, string(html))
+		if err != nil {
+			return false, fmt.Errorf("failed to process html: %w", err)
+		}
 	}
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(resortedHtml))
 	if err != nil {
@@ -449,20 +469,20 @@ func (b *Bilinovel) getChapterByPage(pwPage playwright.Page, chapter *model.Chap
 	content := doc.Find("#acontent").First()
 	cleanChapterContent(content)
 
-	if strings.Contains(resortedHtml, `font-family: "read"`) {
-		html, err := content.Find("p").Last().Html()
-		if err != nil {
-			return false, fmt.Errorf("failed to get html: %v", err)
-		}
-		builder := strings.Builder{}
-		for _, r := range html {
-			_, newRune, ok := b.fontMapper.MappingRune(r)
-			if ok {
-				builder.WriteRune(newRune)
-			}
-		}
-		content.Find("p").Last().SetHtml(builder.String())
-	}
+	// if strings.Contains(resortedHtml, `font-family: "read"`) {
+	// 	html, err := content.Find("p").Last().Html()
+	// 	if err != nil {
+	// 		return false, fmt.Errorf("failed to get html: %v", err)
+	// 	}
+	// 	builder := strings.Builder{}
+	// 	for _, r := range html {
+	// 		_, newRune, ok := b.fontMapper.MappingRune(r)
+	// 		if ok {
+	// 			builder.WriteRune(newRune)
+	// 		}
+	// 	}
+	// 	content.Find("p").Last().SetHtml(builder.String())
+	// }
 
 	if b.textOnly {
 		content.Find("img").Remove()
@@ -536,6 +556,82 @@ func (b *Bilinovel) getImg(url string) ([]byte, error) {
 	return resp.Body(), nil
 }
 
+func isReaderVerification(html string) bool {
+	return strings.Contains(html, "<title>人机阅读验证</title>") && strings.Contains(html, `name="search_challenge"`)
+}
+
+// completeReaderVerification asks the reader to solve the challenge through the
+// same HTTP client that holds the challenge cookie, then processes the returned
+// chapter page with the existing browser pipeline.
+func (b *Bilinovel) completeReaderVerification(page playwright.Page, chapterURL string, challengeHTML string) (string, error) {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(challengeHTML))
+	if err != nil {
+		return "", fmt.Errorf("failed to parse verification page: %w", err)
+	}
+	challenge, ok := doc.Find(`input[name="search_challenge"]`).First().Attr("value")
+	if !ok || challenge == "" {
+		return "", fmt.Errorf("verification page has no challenge token")
+	}
+	captchaPath, ok := doc.Find("#search-captcha").First().Attr("src")
+	if !ok || captchaPath == "" {
+		return "", fmt.Errorf("verification page has no captcha image")
+	}
+	captchaURL := captchaPath
+	if strings.HasPrefix(captchaURL, "/") {
+		captchaURL = "https://www.bilinovel.com" + captchaURL
+	}
+
+	imageResp, err := b.restyClient.R().SetHeader("Referer", chapterURL).Get(captchaURL)
+	if err != nil {
+		return "", fmt.Errorf("failed to download captcha image: %w", err)
+	}
+	if imageResp.StatusCode() != http.StatusOK || len(imageResp.Body()) == 0 {
+		return "", fmt.Errorf("failed to download captcha image: %v", imageResp.Status())
+	}
+	imageFile, err := os.CreateTemp("", "bilinovel-captcha-*.png")
+	if err != nil {
+		return "", fmt.Errorf("failed to save captcha image: %w", err)
+	}
+	captchaFile := imageFile.Name()
+	defer os.Remove(captchaFile)
+	if _, err := imageFile.Write(imageResp.Body()); err != nil {
+		imageFile.Close()
+		return "", fmt.Errorf("failed to save captcha image: %w", err)
+	}
+	if err := imageFile.Close(); err != nil {
+		return "", fmt.Errorf("failed to save captcha image: %w", err)
+	}
+
+	fmt.Printf("\nBilinovel reader verification required. Open the captcha image: %s\nEnter the 4-character code: ", captchaFile)
+	var code string
+	if _, err := fmt.Scanln(&code); err != nil {
+		return "", fmt.Errorf("failed to read captcha code: %w", err)
+	}
+
+	verifiedResp, err := b.restyClient.R().
+		SetHeaders(map[string]string{
+			"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+			"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+			"Referer":         chapterURL,
+		}).
+		SetFormData(map[string]string{
+			"search_challenge": challenge,
+			"search_code":      code,
+		}).
+		Post(chapterURL)
+	if err != nil {
+		return "", fmt.Errorf("failed to submit reader verification: %w", err)
+	}
+	if verifiedResp.StatusCode() != http.StatusOK {
+		return "", fmt.Errorf("failed to submit reader verification: %v", verifiedResp.Status())
+	}
+	if isReaderVerification(verifiedResp.String()) {
+		return "", fmt.Errorf("reader verification was not accepted; please retry with the new captcha")
+	}
+
+	return b.processContentWithPlaywright(page, verifiedResp.String())
+}
+
 // processContentWithPlaywright 使用复用的浏览器实例处理内容
 func (b *Bilinovel) processContentWithPlaywright(page playwright.Page, htmlContent string) (string, error) {
 	// 替换 window.location.replace，防止页面跳转
@@ -563,47 +659,14 @@ func (b *Bilinovel) processContentWithPlaywright(page playwright.Page, htmlConte
 	tempFile.Close()
 	tempFilePath := tempFile.Name()
 
-	// // 屏蔽请求
-	// googleAdsDomains := []string{
-	// 	"adtrafficquality.google",
-	// 	"doubleclick.net",
-	// 	"googlesyndication.com",
-	// 	"googletagmanager.com",
-	// 	"hm.baidu.com",
-	// 	"cloudflareinsights.com",
-	// 	"fsdoa.js",                         // adblock 检测
-	// 	"https://www.linovelib.com/novel/", // 阻止从本地文件跳转到在线页面
-	// }
-	// err = page.Route("**/*", func(route playwright.Route) {
-	// 	for _, d := range googleAdsDomains {
-	// 		if strings.Contains(route.Request().URL(), d) {
-	// 			b.logger.Debug("blocking request", slog.String("url", route.Request().URL()))
-	// 			err := route.Abort("aborted")
-	// 			if err != nil {
-	// 				b.logger.Debug("failed to block request", route.Request().URL(), err)
-	// 			}
-	// 			return
-	// 		}
-	// 	}
-	// 	_ = route.Continue()
-	// })
-	// if err != nil {
-	// 	return "", fmt.Errorf("failed to intercept requests: %w", err)
-	// }
-
-	_, err = page.ExpectResponse(func(url string) bool {
-		return strings.Contains(url, "chapterlog.js")
-	}, func() error {
-		_, err = page.Goto("file://" + filepath.ToSlash(tempFilePath))
-		if err != nil {
-			return fmt.Errorf("could not navigate to file: %w", err)
-		}
-		return nil
-	}, playwright.PageExpectResponseOptions{
-		Timeout: playwright.Float(10000),
+	// Only the document and its blocking scripts are needed. Waiting for the
+	// load event would also wait for every image and tracker on the page.
+	_, err = page.Goto("file://"+filepath.ToSlash(tempFilePath), playwright.PageGotoOptions{
+		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+		Timeout:   playwright.Float(30000),
 	})
 	if err != nil {
-		return "", fmt.Errorf("failed to wait for network request finish")
+		return "", fmt.Errorf("could not navigate to file: %w", err)
 	}
 
 	err = page.Locator("#acontent").WaitFor(playwright.LocatorWaitForOptions{
@@ -614,6 +677,19 @@ func (b *Bilinovel) processContentWithPlaywright(page playwright.Page, htmlConte
 		return "", fmt.Errorf("could not wait for #acontent: %w", err)
 	}
 
+	if err := b.removeHiddenElements(page); err != nil {
+		return "", fmt.Errorf("failed to remove hidden elements: %w", err)
+	}
+
+	processedHTML, err := page.Content()
+	if err != nil {
+		return "", fmt.Errorf("could not get page content: %w", err)
+	}
+
+	return processedHTML, nil
+}
+
+func (b *Bilinovel) removeHiddenElements(page playwright.Page) error {
 	// 遍历所有 #acontent 的子元素, 通过 window.getComputedStyle().display 检测是否是 none, 如果是 none 则从页面删除这个元素
 	result, err := page.Evaluate(`
 		(function() {
@@ -641,15 +717,9 @@ func (b *Bilinovel) processContentWithPlaywright(page playwright.Page, htmlConte
 	`)
 
 	if err != nil {
-		return "", fmt.Errorf("failed to remove hidden elements: %w", err)
+		return err
 	}
 
 	b.logger.Debug("Hidden elements removal result", slog.Any("count", result))
-
-	processedHTML, err := page.Content()
-	if err != nil {
-		return "", fmt.Errorf("could not get page content: %w", err)
-	}
-
-	return processedHTML, nil
+	return nil
 }

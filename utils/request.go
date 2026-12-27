@@ -1,9 +1,9 @@
 package utils
 
 import (
-	"context"
-	"net"
+	"fmt"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -21,17 +21,17 @@ func NewRestyClient(concurrency int) *RestyClient {
 		concurrency: concurrency,
 		sem:         make(chan struct{}, concurrency),
 	}
-	client.client.SetTransport(&http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if addr == "www.bilinovel.com:443" {
-				addr = "64.140.161.52:443"
-			}
-			return (&net.Dialer{
-				Timeout: 10 * time.Second,
-			}).DialContext(ctx, network, addr)
-		},
-		TLSHandshakeTimeout: 10 * time.Second,
-	})
+	// client.client.SetTransport(&http.Transport{
+	// 	DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	// 		if addr == "www.bilinovel.com:443" {
+	// 			addr = "37.9.170.217:443"
+	// 		}
+	// 		return (&net.Dialer{
+	// 			Timeout: 10 * time.Second,
+	// 		}).DialContext(ctx, network, addr)
+	// 	},
+	// 	TLSHandshakeTimeout: 10 * time.Second,
+	// })
 	client.client.
 		OnBeforeRequest(func(c *resty.Client, req *resty.Request) error {
 			client.sem <- struct{}{}
@@ -67,6 +67,19 @@ func NewRestyClient(concurrency int) *RestyClient {
 
 func (c *RestyClient) R() *resty.Request {
 	return c.client.R()
+}
+
+func (c *RestyClient) SetCookies(rawURL string, cookies []*http.Cookie) error {
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return err
+	}
+	jar := c.client.GetClient().Jar
+	if jar == nil {
+		return fmt.Errorf("HTTP client has no cookie jar")
+	}
+	jar.SetCookies(parsedURL, cookies)
+	return nil
 }
 
 type disableLogger struct{}
